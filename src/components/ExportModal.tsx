@@ -1,6 +1,7 @@
 import { CheckCircle2, Download, Film, Loader2, Music, X } from 'lucide-react';
 import { useState } from 'react';
 import type { ExportFormat, ExportQuality, RecordingItem } from '../types/studio';
+import { transcodeInBrowser } from '../utils/clientTranscoder';
 
 interface ExportModalProps {
   recording: RecordingItem;
@@ -38,6 +39,7 @@ export function ExportModal({ recording, onClose }: ExportModalProps) {
   const [selectedFormat, setSelectedFormat] = useState<ExportFormat>('mp4');
   const [quality, setQuality] = useState<ExportQuality>('high');
   const [isExporting, setIsExporting] = useState(false);
+  const [progressPct, setProgressPct] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successFormat, setSuccessFormat] = useState<string | null>(null);
 
@@ -46,58 +48,86 @@ export function ExportModal({ recording, onClose }: ExportModalProps) {
     .replace(/[^a-z0-9-_]+/gi, '-')
     .replace(/^-|-$/g, '');
 
+  const triggerDownload = (blobUrl: string, ext: string, revokeLater = false) => {
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = `${safeTitle || 'grabacion'}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    if (revokeLater) {
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    }
+  };
+
   const handleDownload = async () => {
     setErrorMsg(null);
     setSuccessFormat(null);
+    setProgressPct(null);
 
     // Instant client-side download when format matches native recording and quality is original
     if (selectedFormat === recording.nativeExt && quality === 'original') {
-      const a = document.createElement('a');
-      a.href = recording.url;
-      a.download = `${safeTitle || 'grabacion'}.${selectedFormat}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      triggerDownload(recording.url, selectedFormat, false);
       setSuccessFormat(selectedFormat.toUpperCase());
       return;
     }
 
     setIsExporting(true);
     try {
-      const url = `/api/transcode?format=${encodeURIComponent(selectedFormat)}&quality=${encodeURIComponent(quality)}&sourceExt=${encodeURIComponent(recording.nativeExt)}`;
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-        },
-        body: recording.blob,
-      });
-
-      if (!response.ok) {
-        let message = 'Error al convertir el video.';
-        try {
-          const errJson = (await response.json()) as { error?: string };
-          if (errJson.error) message = errJson.error;
-        } catch {
-          // ignore JSON parse failure
+      // Check if server transcoder API is running (Node/Express host vs static GitHub Pages)
+      let hasBackendTranscoder = false;
+      try {
+        const health = await fetch('./api/health');
+        if (health.ok) {
+          const data = (await health.json()) as { ok?: boolean };
+          hasBackendTranscoder = Boolean(data?.ok);
         }
-        throw new Error(message);
+      } catch {
+        hasBackendTranscoder = false;
       }
 
-      const exportedBlob = await response.blob();
-      const blobUrl = URL.createObjectURL(exportedBlob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = `${safeTitle || 'grabacion'}.${selectedFormat}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-      setSuccessFormat(selectedFormat.toUpperCase());
+      if (hasBackendTranscoder) {
+        const url = `./api/transcode?format=${encodeURIComponent(selectedFormat)}&quality=${encodeURIComponent(quality)}&sourceExt=${encodeURIComponent(recording.nativeExt)}`;
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: recording.blob,
+        });
+
+        if (!response.ok) {
+          let message = 'Error al convertir el video.';
+          try {
+            const errJson = (await response.json()) as { error?: string };
+            if (errJson.error) message = errJson.error;
+          } catch {
+            // ignore JSON parse failure
+          }
+          throw new Error(message);
+        }
+
+        const exportedBlob = await response.blob();
+        const blobUrl = URL.createObjectURL(exportedBlob);
+        triggerDownload(blobUrl, selectedFormat, true);
+        setSuccessFormat(selectedFormat.toUpperCase());
+      } else {
+        // Static GitHub Pages mode: transcode 100% client-side in browser WASM
+        setProgressPct(0);
+        const exportedBlob = await transcodeInBrowser(
+          recording.blob,
+          recording.nativeExt,
+          selectedFormat,
+          quality,
+          (pct) => setProgressPct(pct),
+        );
+        const blobUrl = URL.createObjectURL(exportedBlob);
+        triggerDownload(blobUrl, selectedFormat, true);
+        setSuccessFormat(selectedFormat.toUpperCase());
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo exportar el archivo.');
     } finally {
       setIsExporting(false);
+      setProgressPct(null);
     }
   };
 
@@ -245,7 +275,10 @@ export function ExportModal({ recording, onClose }: ExportModalProps) {
               {isExporting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Convirtiendo a {selectedFormat.toUpperCase()}…</span>
+                  <span>
+                    Convirtiendo a {selectedFormat.toUpperCase()}
+                    {progressPct !== null ? ` (${progressPct}%)` : '…'}
+                  </span>
                 </>
               ) : (
                 <>
